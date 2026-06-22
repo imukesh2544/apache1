@@ -1,0 +1,113 @@
+version: "3.9"
+
+services:
+  # ─── Database ───────────────────────────────────────────────────────
+  postgres:
+    image: timescale/timescaledb:latest-pg15
+    container_name: stratedge_postgres
+    environment:
+      POSTGRES_USER: stratedge
+      POSTGRES_PASSWORD: stratedge_secret
+      POSTGRES_DB: stratedge
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stratedge"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ─── Cache / Broker ──────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: stratedge_redis
+    command: redis-server --maxmemory 512mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
+  # ─── Backend API ─────────────────────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: stratedge_backend
+    environment:
+      DATABASE_URL: postgresql+asyncpg://stratedge:stratedge_secret@postgres:5432/stratedge
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      SECRET_KEY: super-secret-change-in-production
+      DATA_DIR: /app/data
+    volumes:
+      - ./backend:/app
+      - stratedge_data:/app/data
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # ─── Celery Worker ───────────────────────────────────────────────────
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: stratedge_worker
+    environment:
+      DATABASE_URL: postgresql+asyncpg://stratedge:stratedge_secret@postgres:5432/stratedge
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      DATA_DIR: /app/data
+    volumes:
+      - ./backend:/app
+      - stratedge_data:/app/data
+    depends_on:
+      - postgres
+      - redis
+    command: celery -A app.celery_app worker --loglevel=info --concurrency=4 -Q backtest,data,reports
+
+  # ─── Celery Flower (Monitor) ─────────────────────────────────────────
+  flower:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: stratedge_flower
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/1
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+      - worker
+    command: celery -A app.celery_app flower --port=5555
+
+  # ─── Frontend ────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: stratedge_frontend
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    ports:
+      - "3000:3000"
+    environment:
+      REACT_APP_API_URL: http://localhost:8000
+      REACT_APP_WS_URL: ws://localhost:8000
+    depends_on:
+      - backend
+
+volumes:
+  postgres_data:
+  redis_data:
+  stratedge_data:
